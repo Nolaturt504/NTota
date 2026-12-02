@@ -1,45 +1,118 @@
-name: Create release
-
+name: Pixel 9 Pro Custota updates
 on:
   schedule:
-    - cron: '0 */2 * * *'
-   # Allows you to run this workflow manually from the Actions tab
+    - cron: '17,47 * * * *'
   workflow_dispatch:
-    inputs:
-      rooted-graphene-version:
-        description: Git ref of rooted graphene repo to use
-        required: false
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: caiman-production
+  cancel-in-progress: false
+
 jobs:
-  create-release:
+  upstream:
     runs-on: ubuntu-latest
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
+      version: ${{ steps.check.outputs.version }}
     steps:
-      - name: Checkout rooted-graphene script repository
-        uses: actions/checkout@v5
+      - id: check
+        run: |
+          set -euo pipefail
+          read -r version timestamp device channel < <(curl -fsSL --retry 3 https://releases.grapheneos.org/caiman-stable-security-preview)
+          [[ "$version" =~ ^[0-9]{10}$ && "$device" == caiman && "$channel" == stable-security-preview ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        flavor: [magisk, pixincreate, rootless]
+    env:
+      OTA_VERSION: ${{ needs.upstream.outputs.version }}
+      FLAVOR: ${{ matrix.flavor }}
+      GITHUB_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ota
+          fetch-depth: 0
+      - name: Check published manifest and both release assets
+        id: check
+        run: |
+          set -euo pipefail
+          git -C ota show "origin/gh-pages:$FLAVOR/caiman.json" > manifest.json
+          url=$(jq -er '.full.location_ota' manifest.json)
+          old=$(sed -nE 's@.*/download/([0-9]{10})/.*@\1@p' <<< "$url")
+          [[ "$old" =~ ^[0-9]{10}$ && "$old" -le "$OTA_VERSION" ]]
+          current=false
+          if [[ "$url" == "https://github.com/$GITHUB_REPO/releases/download/$OTA_VERSION/caiman-$OTA_VERSION-"*".zip" ]] &&
+             jq -e --arg sig "$url.csig" '.version == 2 and .full.location_csig == $sig' manifest.json >/dev/null; then
+            curl -fsIL --retry 3 "$url" >/dev/null
+            curl -fsIL --retry 3 "$url.csig" >/dev/null
+            current=true
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.current != 'true'
         with:
           repository: schnatterer/rooted-graphene
-          ref: ${{ github.event.inputs.rooted-graphene-version || inputs.rooted-graphene-version || 'main' }}
-          fetch-depth: 1 # Efficent checkout, we only need the one ref
-      - name: Set inputs
-        # Empty means, use version defined in rooted-ota.sh
-        # Just pick an arbitrary device
-        # No MAGISK_PREINIT_DEVICE and SKIP_ROOTLESS leads to only release be checked in checkBuildNecessary
-        run: |
-          echo "DEVICE_ID=caiman" >> $GITHUB_ENV
-          echo "SKIP_ROOTLESS=true" >> $GITHUB_ENV
-      - run: sudo apt-get install -y jq curl git
-      - id: release
+          ref: 1ba3d19969e73833e6581e7a634018783ddc9301
+          path: builder
+          persist-credentials: false
+      - name: Build and publish matching OTA and signature
+        if: steps.check.outputs.current != 'true'
+        working-directory: builder
         env:
+          DEVICE_ID: caiman
+          MAGISK_PREINIT_DEVICE: sda10
+          PAGES_REPO_FOLDER: ../ota
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPO: ${{ github.repository }}
+          PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+          KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
+          CERT_OTA_BASE64: ${{ secrets.CERT_OTA_BASE64 }}
+          KEY_OTA_BASE64: ${{ secrets.KEY_OTA_BASE64 }}
+          FORCE_BUILD: 'true'
+          FORCE_OTA_SERVER_UPLOAD: 'true'
         run: |
-          DEBUG=1 bash -c '. rooted-ota.sh && findLatestVersion && checkBuildNecessary && createReleaseIfNecessary && echo "release_created=true" >> $GITHUB_OUTPUT'
-  
-  # Run explicitly, instead of triggering on release because this would need additional PAT, making it more complicated:
-  # https://stackoverflow.com/a/69063453/1845976
-  trigger-multiple-release:
-    needs: create-release
-    if: needs.create-release.outputs.release_created == 'true'
-    uses: ./.github/workflows/release-multiple.yaml
-    secrets: inherit
+          export SKIP_MAGISK=true SKIP_PIXINCREATE=true SKIP_ROOTLESS=true
+          case "$FLAVOR" in
+            magisk) SKIP_MAGISK=false ;;
+            pixincreate) SKIP_PIXINCREATE=false ;;
+            rootless) SKIP_ROOTLESS=false ;;
+          esac
+          source rooted-ota.sh
+          # Retries publish new matching pairs without overwriting release assets.
+          createAssetSuffix() { echo "-r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; }
+          createAndReleaseRootedOta
+      - name: Verify live Custota feed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git -C ota fetch origin gh-pages
+          git -C ota show "origin/gh-pages:$FLAVOR/caiman.json" > expected.json
+          url=$(jq -er '.full.location_ota' expected.json)
+          [[ "$url" == "https://github.com/$GITHUB_REPO/releases/download/$OTA_VERSION/caiman-$OTA_VERSION-"*".zip" ]]
+          jq -e --arg sig "$url.csig" '.full.location_csig == $sig' expected.json >/dev/null
+          feed="https://nolaturt504.github.io/NTota/$FLAVOR/caiman.json"
+          for attempt in {1..30}; do
+            if curl -fsSL "$feed?run=$GITHUB_RUN_ID-$attempt" | jq -e --slurpfile expected expected.json '. == $expected[0]' >/dev/null; then
+              curl -fsIL --retry 3 "$url" >/dev/null
+              curl -fsIL --retry 3 "$url.csig" >/dev/null
+              exit 0
+            fi
+            if [[ "$attempt" == 1 ]]; then
+              gh api --method POST "repos/$GITHUB_REPO/pages/builds" || echo "Checking for an existing Pages deployment"
+            fi
+            sleep 20
+          done
+          echo "::error::The public Custota feed is stale."
+          exit 1
