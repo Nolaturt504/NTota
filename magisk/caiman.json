@@ -1,7 +1,7 @@
 {
   "version": 2,
   "full": {
-    "location_ota": "https://github.com/Nolaturt504/NTota/releases/download/2026120601/caiman-2026120601-1ba3d19-magisk-v31.1-r48146447521-1.zip",
-    "location_csig": "https://github.com/Nolaturt504/NTota/releases/download/2026120601/caiman-2026120601-1ba3d19-magisk-v31.1-r48146447521-1.zip.csig"
+    "location_ota": "https://github.com/Nolaturt504/NTota/releases/download/2026121001/caiman-2026121001-1ba3d19-magisk-v31.1-r49125179421-1.zip",
+    "location_csig": "https://github.com/Nolaturt504/NTota/releases/download/2026121001/caiman-2026121001-1ba3d19-magisk-v31.1-r49125179421-1.zip.csig"
   }
 }
